@@ -305,6 +305,11 @@ namespace ASCOM.Simulators
         private System.Timers.Timer exposureTimer;
         private System.Timers.Timer coolerTimer;
 
+        // Serialises the cooler timer's ticks, which run on the thread pool, against the cooler properties. Without it a tick that read
+        // coolerOn as true before CoolerOn = false can finish after the setter and write its CCD temperature and cooler power over the
+        // setter's, and the cooler-off branch never writes coolerPower again, so the camera reports CoolerOn false at 100% power.
+        private readonly object coolerLock = new object();
+
         // supported actions
         // should really use constants for the action names,
         private IList<string> supportedActions = new List<string> { "SetFanSpeed", "GetFanSpeed" };
@@ -424,6 +429,17 @@ namespace ASCOM.Simulators
         ///
         /// </remarks>
         private void coolerTimer_Elapsed(object sender, ElapsedEventArgs e)
+        {
+            lock (coolerLock) // A tick reads coolerOn and writes the CCD temperature and cooler power as one step against the cooler properties
+            {
+                UpdateCoolerState();
+            }
+        }
+
+        /// <summary>
+        /// One cooler timer tick: calculate the new CCD temperature and cooler power, see coolerTimer_Elapsed. The caller holds coolerLock.
+        /// </summary>
+        private void UpdateCoolerState()
         {
             // Initialise some variables
             TimeSpan currentCoolingCycleTime = DateTime.Now.Subtract(coolerTargetChangedTime); // Calculate how long this cooling cycle has been running
@@ -847,7 +863,8 @@ namespace ASCOM.Simulators
             get
             {
                 CheckConnected("Can't read the CCD temperature when not connected");
-                double returnValue = AddRandomFluctuation(ccdTemperature);
+                double returnValue;
+                lock (coolerLock) returnValue = AddRandomFluctuation(ccdTemperature);
                 Log.LogMessage("CCDTemperature", "get {0}", returnValue);
                 return returnValue;
             }
@@ -1112,55 +1129,60 @@ namespace ASCOM.Simulators
             {
                 CheckConnected("Can't read CoolerOn when not connected");
                 CheckCapabilityEnabled("CoolerOn", hasCooler);
-                Log.LogMessage("CoolerOn", "get {0}", coolerOn);
-                return coolerOn;
+                bool returnValue;
+                lock (coolerLock) returnValue = coolerOn;
+                Log.LogMessage("CoolerOn", "get {0}", returnValue);
+                return returnValue;
             }
             set
             {
                 CheckConnected("Can't set CoolerOn when not connected");
                 CheckCapabilityEnabled("CoolerOn", hasCooler);
                 Log.LogMessage("CoolerOn", "set {0}", value);
-                coolerOn = value;
-
-                if (coolerOn)// Set the correct cooler temperature starting point, depending on configuration and usage history
+                lock (coolerLock) // A cooler timer tick in progress finishes before the new state is set, and the next tick sees it
                 {
-                    if (coolerResetToAmbient)
-                    {
-                        ccdTemperature = heatSinkTemperature; // Configuration requires that CCD temperature is reset to ambient
-                        Log.LogMessage("CoolerOn", "Cooling cycle will start with the CCD temperature reset to ambient: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
-                    }
-                    else
-                    {
-                        Log.LogMessage("CoolerOn", "Cooling cycle will start with the CCD at its current temperature: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
-                    }
+                    coolerOn = value;
 
-                    coolerPower = 100; // Set the cooler power to full on
-                    ccdStartTemperature = ccdTemperature; // Use the current CCD temperature as the start point
-                    coolerTargetChangedTime = DateTime.Now; // Save the time that the cooler was started
-
-                    if (ccdTemperature != targetCcdTemperature) coolerAtTemperature = false; // We are not at the setpoint so a cooling cycle is required
-                    else coolerAtTemperature = true; // We are at the setpoint so no cooling cycle is required
-
-                    coolerTimer.Enabled = true; // Start the cooler timer if its not already running
-                }
-                else // Cooler off
-                {
-                    if (coolerResetToAmbient) // CCD temperature immediately returns to ambient by configuration
+                    if (coolerOn)// Set the correct cooler temperature starting point, depending on configuration and usage history
                     {
-                        ccdTemperature = heatSinkTemperature; // Set the CCD temperature to ambient
-                        coolerAtTemperature = true; // Indicate that we are already at setpoint temperature
-                        Log.LogMessage("CoolerOn", "CCD temperature reset to ambient due to configuration: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
-                    }
-                    else // Normal behaviour where the cooler warms up from its current temperature
-                    {
-                        coolerAtTemperature = false;
-                        Log.LogMessage("CoolerOn", "CCD temperature left unchanged due to configuration: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
-                    }
+                        if (coolerResetToAmbient)
+                        {
+                            ccdTemperature = heatSinkTemperature; // Configuration requires that CCD temperature is reset to ambient
+                            Log.LogMessage("CoolerOn", "Cooling cycle will start with the CCD temperature reset to ambient: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
+                        }
+                        else
+                        {
+                            Log.LogMessage("CoolerOn", "Cooling cycle will start with the CCD at its current temperature: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
+                        }
 
-                    coolerPower = 0; // Set cooler power to zero because the cooler is off
-                    ccdStartTemperature = ccdTemperature; // Set the start temperature as the current CCD temperature
-                    coolerTargetChangedTime = DateTime.Now; // Set the cooling cycle start time
-                    coolerTimer.Enabled = true; // Make sure that the cooler timer is running
+                        coolerPower = 100; // Set the cooler power to full on
+                        ccdStartTemperature = ccdTemperature; // Use the current CCD temperature as the start point
+                        coolerTargetChangedTime = DateTime.Now; // Save the time that the cooler was started
+
+                        if (ccdTemperature != targetCcdTemperature) coolerAtTemperature = false; // We are not at the setpoint so a cooling cycle is required
+                        else coolerAtTemperature = true; // We are at the setpoint so no cooling cycle is required
+
+                        coolerTimer.Enabled = true; // Start the cooler timer if its not already running
+                    }
+                    else // Cooler off
+                    {
+                        if (coolerResetToAmbient) // CCD temperature immediately returns to ambient by configuration
+                        {
+                            ccdTemperature = heatSinkTemperature; // Set the CCD temperature to ambient
+                            coolerAtTemperature = true; // Indicate that we are already at setpoint temperature
+                            Log.LogMessage("CoolerOn", "CCD temperature reset to ambient due to configuration: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
+                        }
+                        else // Normal behaviour where the cooler warms up from its current temperature
+                        {
+                            coolerAtTemperature = false;
+                            Log.LogMessage("CoolerOn", "CCD temperature left unchanged due to configuration: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
+                        }
+
+                        coolerPower = 0; // Set cooler power to zero because the cooler is off
+                        ccdStartTemperature = ccdTemperature; // Set the start temperature as the current CCD temperature
+                        coolerTargetChangedTime = DateTime.Now; // Set the cooling cycle start time
+                        coolerTimer.Enabled = true; // Make sure that the cooler timer is running
+                    }
                 }
             }
         }
@@ -1177,8 +1199,10 @@ namespace ASCOM.Simulators
             {
                 CheckConnected("Can't read Cooler Power when not connected");
                 CheckCapabilityEnabled("CoolerPower", hasCooler);
-                Log.LogMessage("CoolerPower", "get {0}", coolerPower);
-                return coolerPower;
+                double returnValue;
+                lock (coolerLock) returnValue = coolerPower;
+                Log.LogMessage("CoolerPower", "get {0}", returnValue);
+                return returnValue;
             }
         }
 
@@ -1655,65 +1679,68 @@ namespace ASCOM.Simulators
                 CheckCapabilityEnabled("SetCCDTemperature", canSetCcdTemperature);
                 CheckRange("SetCCDTemperature", coolerSetPointMinimum, value, heatSinkTemperature); // Make sure the set value is in the supported range
                 Log.LogMessage("SetCCDTemperature", "set {0}", value);
-                if (value != setCcdTemperature) // Only try and do something if the new setpoint is different to the current value
+                lock (coolerLock) // A cooler timer tick in progress finishes before the new target is set, and the next tick sees it
                 {
-                    setCcdTemperature = value; // Record the new setpoint temperature
+                    if (value != setCcdTemperature) // Only try and do something if the new setpoint is different to the current value
+                    {
+                        setCcdTemperature = value; // Record the new setpoint temperature
 
-                    // Reset the CCD start temperature if required by configuration
-                    if (coolerResetToAmbient)
-                    {
-                        ccdTemperature = heatSinkTemperature;
-                        Log.LogMessage("SetCCDTemperature", "Starting the cooling cycle with the CCD temperature reset to ambient: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
-                    }
-                    else
-                    {
-                        Log.LogMessage("SetCCDTemperature", "Starting the cooling cycle with the CCD at its current temperature: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
-                    }
+                        // Reset the CCD start temperature if required by configuration
+                        if (coolerResetToAmbient)
+                        {
+                            ccdTemperature = heatSinkTemperature;
+                            Log.LogMessage("SetCCDTemperature", "Starting the cooling cycle with the CCD temperature reset to ambient: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
+                        }
+                        else
+                        {
+                            Log.LogMessage("SetCCDTemperature", "Starting the cooling cycle with the CCD at its current temperature: {0:+0.00;-0.00;' '0.00}", ccdTemperature);
+                        }
 
-                    // Set the cooler target temperature, usually the setpoint - but may not be the setpoint if this is beyond the cooler's capacity... the target temperature will never exceed the cooler's capacity regardless of the setpoint temperature
-                    targetCcdTemperature = setCcdTemperature; // Set a default value
-                    if (targetCcdTemperature < (heatSinkTemperature - coolerDeltaTMax)) // Target temperature is below what the cooler can achieve
-                    {
-                        Log.LogMessage("SetCCDTemperature", "Target CCD temperature < Maximum supported: {0:+0.00;-0.00;' '0.00}, Resetting to: {1}", targetCcdTemperature, heatSinkTemperature - coolerDeltaTMax);
-                        targetCcdTemperature = heatSinkTemperature - coolerDeltaTMax; // Set the target temperature to the maximum that the cooler can achieve.
-                        if (ccdTemperature == targetCcdTemperature) // We are already at the target temperature so flag this
+                        // Set the cooler target temperature, usually the setpoint - but may not be the setpoint if this is beyond the cooler's capacity... the target temperature will never exceed the cooler's capacity regardless of the setpoint temperature
+                        targetCcdTemperature = setCcdTemperature; // Set a default value
+                        if (targetCcdTemperature < (heatSinkTemperature - coolerDeltaTMax)) // Target temperature is below what the cooler can achieve
                         {
-                            Log.LogMessage("SetCCDTemperature", "CCD temperature is already at target, setting coolerAtTemperature to True");
-                            coolerAtTemperature = true;  // Indicate that the cooler is at its setpoint
-                        }
-                        else // Not at the new target so start a cooling cycle
-                        {
-                            Log.LogMessage("SetCCDTemperature", "CCD temperature is not at target, setting coolerAtTemperature to False");
-                            coolerAtTemperature = false;
-                        }
-                    }
-                    else // Target temperature is above what the cooler can achieve
-                    {
-                        // Handle setting temperature to ambient
-                        if (value < heatSinkTemperature) // Temperature has been set below ambient
-                        {
-                            coolerAtTemperature = false; // Indicate that the cooler is not yet at its setpoint
-                        }
-                        else // The setpoint temperature has been set to ambient
-                        {
-                            if (coolerResetToAmbient) // The new setpoint is ambient and we are configured to start at ambient so, by definition, we are already at the setpoint
+                            Log.LogMessage("SetCCDTemperature", "Target CCD temperature < Maximum supported: {0:+0.00;-0.00;' '0.00}, Resetting to: {1}", targetCcdTemperature, heatSinkTemperature - coolerDeltaTMax);
+                            targetCcdTemperature = heatSinkTemperature - coolerDeltaTMax; // Set the target temperature to the maximum that the cooler can achieve.
+                            if (ccdTemperature == targetCcdTemperature) // We are already at the target temperature so flag this
                             {
-                                coolerPower = 0.0; // Set the cooler power to 0.0 because it is at ambient temperature
+                                Log.LogMessage("SetCCDTemperature", "CCD temperature is already at target, setting coolerAtTemperature to True");
                                 coolerAtTemperature = true;  // Indicate that the cooler is at its setpoint
                             }
-                            else
+                            else // Not at the new target so start a cooling cycle
+                            {
+                                Log.LogMessage("SetCCDTemperature", "CCD temperature is not at target, setting coolerAtTemperature to False");
+                                coolerAtTemperature = false;
+                            }
+                        }
+                        else // Target temperature is above what the cooler can achieve
+                        {
+                            // Handle setting temperature to ambient
+                            if (value < heatSinkTemperature) // Temperature has been set below ambient
                             {
                                 coolerAtTemperature = false; // Indicate that the cooler is not yet at its setpoint
                             }
+                            else // The setpoint temperature has been set to ambient
+                            {
+                                if (coolerResetToAmbient) // The new setpoint is ambient and we are configured to start at ambient so, by definition, we are already at the setpoint
+                                {
+                                    coolerPower = 0.0; // Set the cooler power to 0.0 because it is at ambient temperature
+                                    coolerAtTemperature = true;  // Indicate that the cooler is at its setpoint
+                                }
+                                else
+                                {
+                                    coolerAtTemperature = false; // Indicate that the cooler is not yet at its setpoint
+                                }
+                            }
                         }
-                    }
 
-                    // Start a new cooling cycle if required
-                    if (ccdTemperature != targetCcdTemperature)
-                    {
-                        coolerTargetChangedTime = DateTime.Now; // Record the time that the cooling cycle started
-                        ccdStartTemperature = ccdTemperature; // Set the start temperature as the current CCD temperature
-                        coolerTimer.Enabled = true; // Make sure that the cooler timer is running
+                        // Start a new cooling cycle if required
+                        if (ccdTemperature != targetCcdTemperature)
+                        {
+                            coolerTargetChangedTime = DateTime.Now; // Record the time that the cooling cycle started
+                            ccdStartTemperature = ccdTemperature; // Set the start temperature as the current CCD temperature
+                            coolerTimer.Enabled = true; // Make sure that the cooler timer is running
+                        }
                     }
                 }
             }
