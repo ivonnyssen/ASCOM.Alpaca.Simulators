@@ -1851,7 +1851,13 @@ namespace ASCOM.Simulators
             }
             else
             {
-                double ha = AstronomyFunctions.HourAngle(rightAscension, longitude);
+                // The hour angle comes from SiderealTime, the value the last
+                // tick cached, because that is the sidereal time a slew's target
+                // is computed from (MountFunctions.ConvertRaDecToAxes). The live
+                // clock runs up to one tick ahead of it: from it, the prediction
+                // names the new side for the tick after a target crosses the
+                // meridian while a slew issued then stays on the side it is on.
+                double ha = AstronomyFunctions.RangeHA(SiderealTime - rightAscension);
                 if (ha < 0.0 && ha >= -12.0) sideOfPier = PointingState.ThroughThePole;
                 else if (ha >= 0.0 && ha <= 12.0) sideOfPier = PointingState.Normal;
                 else sideOfPier = PointingState.Unknown;
